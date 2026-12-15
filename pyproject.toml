@@ -1,6 +1,6 @@
 [project]
 name = "web2textpy"
-version = "0.2.1"
+version = "0.2.2"
 description = "Python reimplementation of the Web2Text pipeline for labeling HTML DOM nodes as content or boilerplate"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -47,4 +47,4 @@ build-backend = "hatchling.build"
 packages = ["web2text.py"]
 
 [tool.hatch.build.targets.sdist]
-exclude = ["assets/", "evaluate.py", "push_to_hf.py"]
+exclude = [".claude/", "assets/", "evaluate.py", "push_to_hf.py"]

@@ -677,19 +677,44 @@ def extract_text(tree: etree._Element) -> str:
     return "\n".join(parts)
 
 
-def _append_own_text(parts: list[str], el: etree._Element) -> None:
-    """Append a content node's OWN text -- ``el.text`` then ``el.tail`` -- to *parts*.
+# A text unit is one text slot of the DOM: ``(el, "text")`` is the text before the
+# first child of ``el``; ``(el, "tail")`` is the text after ``el`` closes.
+TextUnit = tuple[etree._Element, str]
 
-    ``el.text`` is the text before the node's first child; ``el.tail`` is the
-    text after the node, in the parent's flow. Each is stripped, normalized, and
-    skipped when empty. No subtree recursion: descendants contribute their own
-    text only when they too are content-labeled and visited in their own right.
+
+def _own_units(el: etree._Element) -> set[TextUnit]:
+    """The text a node owns: its ``el.text`` and its ``el.tail``."""
+    return {(el, "text"), (el, "tail")}
+
+
+def _segments_in_document_order(
+    root: etree._Element, units: set[TextUnit]
+) -> list[str]:
+    """Stripped, non-empty text of *units*, each once, in the page's reading order.
+
+    An element's tail comes after its whole subtree. Emitting it together with
+    ``el.text`` would reorder nested inline markup: in
+    ``<li><em>see <a>docs</a></em> for more</li>`` the words ``for more`` would
+    come before ``docs``.
     """
-    for segment in (el.text, el.tail):
-        if segment and segment.strip():
-            text = normalize_text(segment)
-            if text:
-                parts.append(text)
+    segments: list[str] = []
+    stack: list[TextUnit] = [(root, "text")]
+    while stack:
+        el, slot = stack.pop()
+        if (el, slot) in units:
+            segment = (getattr(el, slot) or "").strip()
+            if segment:
+                segments.append(segment)
+        if slot == "text":
+            stack.append((el, "tail"))
+            stack.extend((child, "text") for child in reversed(el))
+    return segments
+
+
+def _tree_root(el: etree._Element) -> etree._Element:
+    while (parent := el.getparent()) is not None:
+        el = parent
+    return el
 
 
 def extract_text_direct(tree: etree._Element) -> str:
@@ -702,13 +727,12 @@ def extract_text_direct(tree: etree._Element) -> str:
     ``p.text`` and ``after.`` is ``a.tail``, both recovered. Boilerplate-labeled
     descendants of a content node are excluded.
     """
-    parts: list[str] = []
+    units: set[TextUnit] = set()
     for el in tree.iter():
-        if not isinstance(el.tag, str):
-            continue
-        if el.get("data-label") == "content":
-            _append_own_text(parts, el)
-    return "\n".join(parts)
+        if isinstance(el.tag, str) and el.get("data-label") == "content":
+            units |= _own_units(el)
+    texts = map(normalize_text, _segments_in_document_order(tree, units))
+    return "\n".join(filter(None, texts))
 
 
 def extract_text_from_labeled_html(labeled_html: str) -> str:
@@ -731,17 +755,18 @@ def extract_text_from_nodes(nodes: list[etree._Element], labels: list[int]) -> s
 
     For callers that already hold classified lxml elements (e.g. a GNN node
     classifier) rather than a labeled HTML string. Emits each content-labeled
-    (``label == 1``) node's own ``el.text`` + ``el.tail`` in list order, matching
-    :func:`extract_text_direct`. ``nodes`` and ``labels`` must be equal length
-    and in document order.
+    (``label == 1``) node's own ``el.text`` + ``el.tail`` in document order, matching
+    :func:`extract_text_direct`. ``nodes`` and ``labels`` must be equal length,
+    and all nodes must belong to one tree.
     """
     if not nodes:
         return ""
-    parts: list[str] = []
+    units: set[TextUnit] = set()
     for el, label in zip(nodes, labels, strict=True):
         if isinstance(el.tag, str) and label == 1:
-            _append_own_text(parts, el)
-    return "\n".join(parts)
+            units |= _own_units(el)
+    texts = map(normalize_text, _segments_in_document_order(_tree_root(nodes[0]), units))
+    return "\n".join(filter(None, texts))
 
 
 # Inline-level tags whose text stays merged with the surrounding prose (never a
@@ -753,36 +778,26 @@ INLINE_TAGS = frozenset({
 })
 
 
-def _inline_recovery_parts(el: etree._Element) -> list[str]:
-    """Text of a content node *el* recovering inline-descendant text + all child tails.
+def _inline_recovery_units(el: etree._Element) -> set[TextUnit]:
+    """Text units of a content node *el*, with inline-descendant text + all child tails.
 
-    Emits ``el.text``, then for every descendant: the text of INLINE children
-    (recursively) and the ``.tail`` of EVERY child (inline and block — the
-    block-child tails carry the prose on container-only-labeled docs), then
-    ``el.tail``. Block children's own ``.text`` is reached when they are content
-    nodes in their own right.
+    Adds to the node's own units the text of INLINE children (recursively) and the
+    ``.tail`` of EVERY child (inline and block — the block-child tails carry the
+    prose on container-only-labeled docs). Block children's own ``.text`` is
+    reached when they are content nodes in their own right.
+
+    Returns a set because nested content nodes recover overlapping text, which
+    must be emitted only once.
     """
-    parts: list[str] = []
-    if el.text and el.text.strip():
-        parts.append(el.text.strip())
-
-    def walk(node: etree._Element) -> None:
-        for ch in node:
-            if not isinstance(ch.tag, str):
-                if ch.tail and ch.tail.strip():
-                    parts.append(ch.tail.strip())
-                continue
-            if ch.tag in INLINE_TAGS:
-                if ch.text and ch.text.strip():
-                    parts.append(ch.text.strip())
-                walk(ch)
-            if ch.tail and ch.tail.strip():
-                parts.append(ch.tail.strip())
-
-    walk(el)
-    if el.tail and el.tail.strip():
-        parts.append(el.tail.strip())
-    return parts
+    units = _own_units(el)
+    pending = [el]
+    while pending:
+        for child in pending.pop():
+            units.add((child, "tail"))
+            if isinstance(child.tag, str) and child.tag in INLINE_TAGS:
+                units.add((child, "text"))
+                pending.append(child)
+    return units
 
 
 def _content_subtree_words(nodes: list[etree._Element], labels: list[int]) -> int:
@@ -814,7 +829,7 @@ def extract_text_from_nodes_adaptive(
     would emit against the total word mass of the content subtrees. If that ratio
     is below ``threshold`` the labels mark only *containers* (the prose lives in
     unlabeled descendants), so this recurses to recover it
-    (:func:`_inline_recovery_parts`); otherwise it returns the precise variant-D
+    (:func:`_inline_recovery_units`); otherwise it returns the precise variant-D
     text. The per-document routing keeps precision high on fine-labeled pages
     while rescuing the recall-collapsed container-only pages.
 
@@ -823,22 +838,22 @@ def extract_text_from_nodes_adaptive(
     """
     if not nodes:
         return ""
-    d_parts: list[str] = []
-    for el, label in zip(nodes, labels, strict=True):
-        if isinstance(el.tag, str) and label == 1:
-            for seg in (el.text, el.tail):
-                if seg and seg.strip():
-                    d_parts.append(seg.strip())
-    d_words = sum(len(s.split()) for s in d_parts)
+    content = [
+        el
+        for el, label in zip(nodes, labels, strict=True)
+        if isinstance(el.tag, str) and label == 1
+    ]
+    root = _tree_root(nodes[0])
+    own_units: set[TextUnit] = set().union(*map(_own_units, content))
+    segments = _segments_in_document_order(root, own_units)
+
+    own_words = sum(len(segment.split()) for segment in segments)
     subtree_words = _content_subtree_words(nodes, labels)
-    ratio = d_words / subtree_words if subtree_words > 0 else 1.0
+    ratio = own_words / subtree_words if subtree_words > 0 else 1.0
     if ratio < threshold:
-        parts: list[str] = []
-        for el, label in zip(nodes, labels, strict=True):
-            if isinstance(el.tag, str) and label == 1:
-                parts.extend(_inline_recovery_parts(el))
-        return "\n".join(parts)
-    return "\n".join(d_parts)
+        recovered: set[TextUnit] = set().union(*map(_inline_recovery_units, content))
+        segments = _segments_in_document_order(root, recovered)
+    return "\n".join(segments)
 
 
 # ---------------------------------------------------------------------------
