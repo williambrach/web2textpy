@@ -88,6 +88,48 @@ class FallbackRule(unittest.TestCase):
         )
 
 
+class TreeRoots(unittest.TestCase):
+    """Text comes from the trees of the selected nodes, whatever comes first in the list."""
+
+    FNS = (extract_text_from_nodes, extract_text_from_nodes_adaptive)
+
+    def test_comment_or_instruction_before_the_root(self):
+        for prolog in ("<!-- c -->", "<?pi x?>"):
+            doc = html.document_fromstring(f"{prolog}<html><body>{NESTED}</body></html>")
+            nodes = [doc.getprevious(), *doc.iter()]
+            self.assertNotIsInstance(nodes[0].tag, str)
+            labels = [0] + [1] * (len(nodes) - 1)
+            for fn in self.FNS:
+                with self.subTest(fn=fn.__name__, prolog=prolog):
+                    self.assertEqual(fn(nodes, labels).split("\n"), list("12345"))
+
+    def test_nodes_from_two_trees(self):
+        trees = [html.fragment_fromstring(m) for m in (NESTED, "<p>6 <b>7</b> 8</p>")]
+        nodes = [el for tree in trees for el in tree.iter()]
+        for fn in self.FNS:
+            with self.subTest(fn=fn.__name__):
+                self.assertEqual(fn(nodes, [1] * len(nodes)).split("\n"), list("12345678"))
+
+    def test_detached_node(self):
+        root = html.fragment_fromstring(f"<div><p>0</p>{NESTED}</div>")
+        nodes = list(root.iter())
+        root.remove(root[1])
+        for fn in self.FNS:
+            with self.subTest(fn=fn.__name__):
+                self.assertEqual(fn(nodes, [1] * len(nodes)).split("\n"), list("012345"))
+
+    def test_element_tree_input(self):
+        root = html.fragment_fromstring(NESTED)
+        for el in root.iter():
+            el.set("data-label", "content")
+        self.assertEqual(extract_text_direct(root.getroottree()).split("\n"), list("12345"))
+
+    def test_node_iterator_input(self):
+        root = html.fragment_fromstring(NESTED)
+        out = extract_text_from_nodes(root.iter(), [1] * 3)
+        self.assertEqual(out.split("\n"), list("12345"))
+
+
 class EmptyInput(unittest.TestCase):
     def test_no_nodes_or_no_selection(self):
         for fn in (extract_text_from_nodes, extract_text_from_nodes_adaptive):

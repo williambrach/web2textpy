@@ -688,9 +688,13 @@ def _own_units(el: etree._Element) -> set[TextUnit]:
 
 
 def _segments_in_document_order(
-    root: etree._Element, units: set[TextUnit]
+    content: list[etree._Element], units: set[TextUnit]
 ) -> list[str]:
     """Stripped, non-empty text of *units*, each once, in the page's reading order.
+
+    Walks the tree of every node in *content*, so nodes from several trees (or
+    detached from their page) keep their text: one tree after the other, in the
+    order in which *content* first reaches them.
 
     An element's tail comes after its whole subtree. Emitting it together with
     ``el.text`` would reorder nested inline markup: in
@@ -698,7 +702,8 @@ def _segments_in_document_order(
     come before ``docs``.
     """
     segments: list[str] = []
-    stack: list[TextUnit] = [(root, "text")]
+    roots = dict.fromkeys(map(_tree_root, content))
+    stack: list[TextUnit] = [(root, "text") for root in reversed(roots)]
     while stack:
         el, slot = stack.pop()
         if (el, slot) in units:
@@ -727,11 +732,13 @@ def extract_text_direct(tree: etree._Element) -> str:
     ``p.text`` and ``after.`` is ``a.tail``, both recovered. Boilerplate-labeled
     descendants of a content node are excluded.
     """
-    units: set[TextUnit] = set()
-    for el in tree.iter():
-        if isinstance(el.tag, str) and el.get("data-label") == "content":
-            units |= _own_units(el)
-    texts = map(normalize_text, _segments_in_document_order(tree, units))
+    content = [
+        el
+        for el in tree.iter()
+        if isinstance(el.tag, str) and el.get("data-label") == "content"
+    ]
+    units: set[TextUnit] = set().union(*map(_own_units, content))
+    texts = map(normalize_text, _segments_in_document_order(content, units))
     return "\n".join(filter(None, texts))
 
 
@@ -756,16 +763,17 @@ def extract_text_from_nodes(nodes: list[etree._Element], labels: list[int]) -> s
     For callers that already hold classified lxml elements (e.g. a GNN node
     classifier) rather than a labeled HTML string. Emits each content-labeled
     (``label == 1``) node's own ``el.text`` + ``el.tail`` in document order, matching
-    :func:`extract_text_direct`. ``nodes`` and ``labels`` must be equal length,
-    and all nodes must belong to one tree.
+    :func:`extract_text_direct`. ``nodes`` and ``labels`` must be equal length.
     """
     if not nodes:
         return ""
-    units: set[TextUnit] = set()
-    for el, label in zip(nodes, labels, strict=True):
-        if isinstance(el.tag, str) and label == 1:
-            units |= _own_units(el)
-    texts = map(normalize_text, _segments_in_document_order(_tree_root(nodes[0]), units))
+    content = [
+        el
+        for el, label in zip(nodes, labels, strict=True)
+        if isinstance(el.tag, str) and label == 1
+    ]
+    units: set[TextUnit] = set().union(*map(_own_units, content))
+    texts = map(normalize_text, _segments_in_document_order(content, units))
     return "\n".join(filter(None, texts))
 
 
@@ -843,16 +851,15 @@ def extract_text_from_nodes_adaptive(
         for el, label in zip(nodes, labels, strict=True)
         if isinstance(el.tag, str) and label == 1
     ]
-    root = _tree_root(nodes[0])
     own_units: set[TextUnit] = set().union(*map(_own_units, content))
-    segments = _segments_in_document_order(root, own_units)
+    segments = _segments_in_document_order(content, own_units)
 
     own_words = sum(len(segment.split()) for segment in segments)
     subtree_words = _content_subtree_words(nodes, labels)
     ratio = own_words / subtree_words if subtree_words > 0 else 1.0
     if ratio < threshold:
         recovered: set[TextUnit] = set().union(*map(_inline_recovery_units, content))
-        segments = _segments_in_document_order(root, recovered)
+        segments = _segments_in_document_order(content, recovered)
     return "\n".join(segments)
 
 
